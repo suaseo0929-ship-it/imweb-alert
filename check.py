@@ -23,9 +23,20 @@ def send(text):
 def get_projects():
     with sync_playwright() as p:
         browser = p.chromium.launch()
-        page = browser.new_page(locale="ko-KR")
-        page.goto(URL, wait_until="networkidle", timeout=60000)
-        page.wait_for_timeout(3000)
+        page = browser.new_page(
+            locale="ko-KR",
+            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36",
+        )
+        page.goto(URL, wait_until="domcontentloaded", timeout=60000)
+        try:
+            # '모집중' 글자가 화면에 나타날 때까지 최대 30초 기다리기
+            page.wait_for_function(
+                "document.body && document.body.innerText.includes('모집중')",
+                timeout=30000,
+            )
+        except Exception:
+            pass
+        page.wait_for_timeout(2000)
         text = page.inner_text("body")
         browser.close()
 
