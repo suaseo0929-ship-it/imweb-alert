@@ -1,5 +1,5 @@
 # 아임웹 작업 의뢰 새 글 알림봇 (텔레그램 + 제미나이 AI 지원서 초안)
-import json, os, re, sys, urllib.request, urllib.parse
+import json, os, re, sys, time, urllib.request, urllib.parse, urllib.error
 from playwright.sync_api import sync_playwright
 
 LIST_URL = "https://www.imweb.me/expert/project"
@@ -92,21 +92,32 @@ def parse_projects(text):
 
 
 def get_detail(page, title):
-    """목록에서 의뢰 카드를 눌러 상세 페이지 주소와 내용을 가져오기"""
-    try:
-        open_list(page)
-        page.get_by_text(title, exact=True).first.click()
-        page.wait_for_url(re.compile(r".*/expert/project/w.+"), timeout=20000)
-        page.wait_for_timeout(3000)
-        text = page.inner_text("body")
-        start = text.find(title)
-        detail = text[start:] if start >= 0 else text
-        m = re.search(r"(\d+)명의 전문가가 지원", text)
-        applicants = m.group(1) if m else None
-        return page.url, detail[:6000], applicants
-    except Exception as e:
-        print("상세 페이지 읽기 실패:", title, e)
-        return LIST_URL, "", None
+    """목록에서 의뢰 카드를 눌러 상세 페이지 주소와 내용을 가져오기 (여러 방법으로 재시도)"""
+    short = title.split(" 웹사이트")[0].split(" 외 ")[0][:20]
+    finders = [
+        lambda: page.get_by_text(title, exact=True),
+        lambda: page.get_by_text(re.compile(re.escape(title), re.I)),
+        lambda: page.get_by_text(re.compile(re.escape(short), re.I)),
+    ]
+    last_err = ""
+    for attempt in range(2):
+        for find in finders:
+            try:
+                open_list(page)
+                page.wait_for_timeout(1500)
+                find().first.click(timeout=8000)
+                page.wait_for_url(re.compile(r".*/expert/project/w.+"), timeout=15000)
+                page.wait_for_timeout(3000)
+                text = page.inner_text("body")
+                start = text.lower().find(short.lower())
+                detail = text[start:] if start >= 0 else text
+                m = re.search(r"(\d+)명의 전문가가 지원", text)
+                applicants = m.group(1) if m else None
+                return page.url, detail[:6000], applicants, ""
+            except Exception as e:
+                last_err = str(e).splitlines()[0][:150]
+                print("상세 페이지 읽기 재시도:", title, last_err)
+    return LIST_URL, "", None, last_err
 
 
 def ai_draft(title, detail):
@@ -128,7 +139,14 @@ def ai_draft(title, detail):
             headers={"x-goog-api-key": API_KEY, "content-type": "application/json"},
         )
         try:
-            r = json.load(urllib.request.urlopen(req, timeout=90))
+            try:
+                r = json.load(urllib.request.urlopen(req, timeout=90))
+            except urllib.error.HTTPError as he:
+                if he.code in (429, 500, 503):
+                    time.sleep(30)
+                    r = json.load(urllib.request.urlopen(req, timeout=90))
+                else:
+                    raise
             parts = r["candidates"][0]["content"]["parts"]
             text = "".join(p.get("text", "") for p in parts if not p.get("thought")).strip()
             if text:
@@ -141,7 +159,7 @@ def ai_draft(title, detail):
 
 
 def notify(page, title, desc):
-    url, detail, applicants = get_detail(page, title)
+    url, detail, applicants, err = get_detail(page, title)
     head = f"🔔 새 의뢰가 올라왔어요!\n\n📌 {title}\n{desc}"
     if applicants:
         head += f"\n👥 현재 지원자 {applicants}명"
@@ -154,6 +172,8 @@ def notify(page, title, desc):
         send(draft.strip())  # 길게 눌러 바로 복사할 수 있도록 초안만 따로 보내기
     elif result:
         send(head + "\n\n" + result)
+    elif err:
+        send(head + f"\n\n⚠️ 상세 내용을 읽지 못해 초안을 만들지 못했어요. 링크에서 직접 확인해 주세요.\n(사유: {err})")
     else:
         send(head)
 
@@ -185,7 +205,9 @@ def main():
         else:
             done = []
             new = [(pr, k) for pr, k in zip(projects, keys) if k not in seen]
-            for (t, d), k in new[:MAX_PER_RUN]:
+            for i, ((t, d), k) in enumerate(new[:MAX_PER_RUN]):
+                if i:
+                    time.sleep(10)
                 notify(page, t, d)
                 done.append(k)
         browser.close()
